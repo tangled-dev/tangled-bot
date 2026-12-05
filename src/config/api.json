@@ -88,6 +88,24 @@
       "version_released": "1.0.0",
       "permission": "{\"require_identity\": false, \"private\": false}",
       "enable": true
+    },
+    {
+      "id": "b4VXQNtfvXwLBaSZ",
+      "name": "list_order",
+      "description": "returns the bot's orders, newest first, by exchange and symbol",
+      "method": "GET",
+      "version_released": "1.0.0",
+      "permission": "{\"require_identity\": false, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "g5yQWWEDuJwOhlvx",
+      "name": "list_exchange_api_key_status",
+      "description": "returns for each exchange whether the bot holds its api key and when it was saved, nothing of the key itself",
+      "method": "GET",
+      "version_released": "1.0.0",
+      "permission": "{\"require_identity\": false, \"private\": false}",
+      "enable": true
     }
   ]
 }
