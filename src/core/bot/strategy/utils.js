@@ -12,6 +12,12 @@ export const getOrderAmountAndPrice = (prices, volumes, amount, priceMin, priceM
             break;
         }
     }
+    if (price === undefined) { // nothing in the book inside the price range
+        return {
+            price,
+            size: amount
+        };
+    }
     return {
         price: parseFloat(price.toFixed(pricePrecision)),
         size : Math.min(aggVolume, amount)

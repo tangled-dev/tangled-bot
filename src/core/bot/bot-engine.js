@@ -37,11 +37,10 @@ class BotEngine {
     };
 
     constructor() {
-        this.initialized         = false;
-        this.orderBooks          = {};
-        this.onOrderBookCallback = {};
+        this.initialized      = false;
+        this.orderBooks       = {};
+        this.unansweredOrders = [];
         this._initializeExchangeSymbolsValues(this.orderBooks, undefined);
-        this._initializeExchangeSymbolsValues(this.onOrderBookCallback, []);
         this._updateExternalPriceSources();
     }
 
@@ -56,13 +55,13 @@ class BotEngine {
                             price = response.data.price;
                         }
                         else {
-                            logError(`Error fetching price for ${tradingPair} - response: ${JSON.stringify(response)}`);
+                            this.logger && logError(this.logger, `Error fetching price for ${tradingPair} - response: ${JSON.stringify(response)}`);
                         }
                         BotEngine.EXTERNAL_PRICE.fiatleak[tradingPair] = price;
                     }
                     catch (e) {
-                        logError(this.logger, `Error fetching price for ${tradingPair} - error: ${e}`);
                         BotEngine.EXTERNAL_PRICE.fiatleak[tradingPair] = undefined;
+                        this.logger && logError(this.logger, `Error fetching price for ${tradingPair} - error: ${e}`);
                     }
                 });
             }
@@ -94,13 +93,19 @@ class BotEngine {
     fetchOrderBookTask(exchange, symbol) {
         return ExchangeApi.get(exchange).getOrderBook(symbol)
                           .then(orderBook => {
-                              this.orderBooks[exchange][symbol] = orderBook;
-                              if (orderBook && this.onOrderBookCallback[exchange][symbol].length > 0) {
-                                  this.onOrderBookCallback[exchange][symbol].forEach(callback => callback(orderBook));
-                                  this.onOrderBookCallback[exchange][symbol] = [];
+                              if (![orderBook?.askPrices, orderBook?.askVolumes, orderBook?.bidPrices, orderBook?.bidVolumes].every(Array.isArray)) {
+                                  throw Error(`not an order book: ${JSON.stringify(orderBook)}`);
                               }
+                              this.orderBooks[exchange][symbol] = orderBook;
                           })
-                          .catch(_ => _);
+                          .catch(e => {
+                              // no strategy runs on a book that is no longer
+                              // the exchange's
+                              if (this.orderBooks[exchange][symbol] !== null && ExchangeApi.get(exchange).apiKey) {
+                                  logError(this.logger, `Error fetching order book for ${exchange} ${symbol} - error: ${e.message}`);
+                              }
+                              this.orderBooks[exchange][symbol] = null;
+                          });
     }
 
     initialize() {
@@ -130,7 +135,6 @@ class BotEngine {
         else if (strategy.strategy_type === 'strategy-price-change') {
             waitTime    = strategy.extra_config.time_frame;
             botStrategy = new BotStrategyPriceChange(strategy, strategy.symbol, strategy.extra_config.price_change_percentage, strategy.order_ttl);
-            this.onOrderBookCallback[strategy.exchange_id][strategy.symbol].push(orderBook => botStrategy.setLastPrice(orderBook));
         }
         else if (strategy.strategy_type === 'strategy-spread') {
             waitTime = strategy.extra_config.time_frequency;
@@ -154,6 +158,7 @@ class BotEngine {
 
         botStrategy.setWaitTime(waitTime);
         botStrategy.setExternalPriceSource(BotEngine.EXTERNAL_PRICE);
+        botStrategy.setUnansweredOrders(this.unansweredOrders);
 
         task.scheduleTask(taskId, async() => {
             const orderBook = this.orderBooks[strategy.exchange_id][strategy.symbol];
@@ -173,69 +178,95 @@ class BotEngine {
         this.registerStrategyTask(strategy);
     }
 
-    orderExpireTask() {
-        const orderRepository = database.getRepository('order');
-        return orderRepository.list({status: 1}, 'create_date ASC')
-                              .then(orders => {
-                                  return new Promise(resolve => {
-                                      async.eachSeries(orders, (order, callback) => {
-                                          const now = Math.floor(Date.now() / 1000);
-                                          if (order.timestamp + order.order_ttl < now) {
-                                              let callbackCalled = false;
-                                              const triggerCallback = () => {
-                                                  if(!callbackCalled) {
-                                                      callbackCalled = true;
-                                                      callback();
-                                                  }
-                                              }
-                                              ExchangeApi.get(order.exchange_id)
-                                                         .cancelOrder(order.symbol, order.order_number)
-                                                         .then(() => {
-                                                             triggerCallback()
-                                                             return orderRepository.upsert(order.exchange_id, order.order_number, order.price, order.order_size, order.order_filled, order.state, order.action, order.order_type, order.symbol, order.timestamp, order.order_ttl, 2);
-                                                         })
-                                                         .catch(error => logError(this.logger, JSON.stringify({
-                                                             ctx: 'orderExpireTask',
-                                                             error
-                                                         })));
-                                              setTimeout(() => triggerCallback(), 250);
-                                          }
-                                          else {
-                                              callback();
-                                          }
-                                      }, () => resolve());
-                                  });
-                              });
+    /**
+     * closes the bot's orders whose time to live is over. What they did not
+     * fill goes back to the budget of their strategy
+     */
+    async orderExpireTask() {
+        const now    = Math.floor(Date.now() / 1000);
+        const orders = (await database.getRepository('order').list({status: 1}, 'create_date ASC') || [])
+            .filter(order => order.timestamp + order.order_ttl < now);
+
+        for (const [exchange, expiredOrders] of _.entries(_.groupBy(orders, 'exchange_id'))) {
+            try {
+                const activeOrders = new Map((await ExchangeApi.get(exchange).listActiveOrders()).map(order => [
+                    String(order.orderId),
+                    order
+                ]));
+                for (const chunk of _.chunk(expiredOrders, 5)) {
+                    await Promise.all(chunk.map(order => this.closeOrder(order, activeOrders.get(String(order.order_number)))
+                                                             .catch(e => logError(this.logger, `orderExpireTask: ${e.message}`))));
+                }
+            }
+            catch (e) {
+                // tried again on the next run
+                ExchangeApi.get(exchange).apiKey && logError(this.logger, `orderExpireTask: ${e.message}`);
+            }
+        }
     }
 
-    removeExchangeUnmanagedOrderTask(exchange) {
-        const orderRepository = database.getRepository('order');
-        const exchangeApi     = ExchangeApi.get(exchange);
-        return exchangeApi.getState().then(state => state.activeOrders)
-                          .then(orders => {
-                              return new Promise(resolve => {
-                                  async.eachSeries(orders, (order, callback) => {
-                                      orderRepository.get({
-                                          exchange_id : exchange,
-                                          order_number: order.orderId
-                                      }).catch(_ => _).then(dbOrder => {
-                                          if ((!dbOrder && order.timestamp < Date.now() - 60000) || dbOrder?.status === 2) {
-                                              let callbackCalled = false;
-                                              const triggerCallback = () => {
-                                                  if(!callbackCalled) {
-                                                      callbackCalled = true;
-                                                      callback();
-                                                  }
-                                              }
-                                              exchangeApi.cancelOrder(order.symbol, order.orderId).catch(_ => _).then(() => triggerCallback());
-                                              setTimeout(() => triggerCallback(), 250);
-                                          } else {
-                                              callback();
-                                          }
-                                      });
-                                  }, () => resolve());
-                              });
-                          });
+    /**
+     * @param order the bot's own order
+     * @param activeOrder the same order in the exchange's book, undefined when
+     *     it is no longer there
+     */
+    async closeOrder(order, activeOrder) {
+        const close = (state, orderFilled) => database.getRepository('order')
+                                                      .upsert(order.exchange_id, order.order_number, order.price, order.order_size, orderFilled, state, order.action, order.order_type, order.symbol, order.timestamp, order.order_ttl, 2);
+        if (!activeOrder) {
+            if (order.timestamp + 10 > Math.floor(Date.now() / 1000)) {
+                return; // so new that the exchange may not list it yet
+            }
+            // it filled, or was cancelled by hand: its amount stays used
+            return close('CLOSED', order.order_filled);
+        }
+
+        await ExchangeApi.get(order.exchange_id).cancelOrder(order.symbol, order.order_number);
+        await close('CANCELLED', activeOrder.filled || 0);
+        if (order.strategy_id) {
+            await database.getRepository('strategy').addAmountTraded(order.strategy_id, (activeOrder.filled || 0) - order.order_size);
+        }
+    }
+
+    /**
+     * cancels the bot's own orders that are in the book and should not be: one
+     * it already closed, and one it placed without getting the exchange's
+     * answer. Any other order on the account belongs to its owner and is never
+     * touched
+     */
+    async removeLeftoverOrderTask(exchange) {
+        _.remove(this.unansweredOrders, order => order.timestamp < Date.now() - 120000);
+        for (const activeOrder of await ExchangeApi.get(exchange).listActiveOrders()) {
+            try {
+                const order = await database.getRepository('order').get({
+                    exchange_id : exchange,
+                    order_number: activeOrder.orderId
+                });
+                if (order?.status === 2) {
+                    await ExchangeApi.get(exchange).cancelOrder(order.symbol, order.order_number);
+                }
+                else if (!order) {
+                    const unanswered = this.unansweredOrders.find(unansweredOrder => this._isSameOrder(exchange, unansweredOrder, activeOrder));
+                    if (unanswered) {
+                        await ExchangeApi.get(exchange).cancelOrder(unanswered.symbol, activeOrder.orderId);
+                        _.pull(this.unansweredOrders, unanswered);
+                        await database.getRepository('strategy').addAmountTraded(unanswered.strategy_id, (activeOrder.filled || 0) - unanswered.size);
+                    }
+                }
+            }
+            catch (e) {
+                logError(this.logger, `removeLeftoverOrderTask: ${e.message}`);
+            }
+        }
+    }
+
+    _isSameOrder(exchange, order, activeOrder) {
+        return order.exchange_id === exchange
+               && order.symbol === activeOrder.symbol?.toUpperCase()
+               && order.action === activeOrder.action?.toUpperCase()
+               && order.price === Number(activeOrder.price)
+               && order.size === Number(activeOrder.size)
+               && Math.abs(activeOrder.timestamp - order.timestamp) < 30000;
     }
 
     registerTask() {
@@ -250,8 +281,8 @@ class BotEngine {
         }).then(() => {
             this._applyExchangeSymbols((exchange, symbol) => task.scheduleTask(`get_order_book_${exchange}_${symbol}`, this.fetchOrderBookTask.bind(this, exchange, symbol), 1000, true));
             task.scheduleTask('expire_orders', this.orderExpireTask.bind(this), 1000, true);
-            task.scheduleTask('remove_exchange_unmanaged_order_fiatleak', this.removeExchangeUnmanagedOrderTask.bind(this, 'fiatleak'), 5000, true);
-            task.scheduleTask('remove_exchange_unmanaged_order_tangled', this.removeExchangeUnmanagedOrderTask.bind(this, 'tangled'), 5000, true);
+            task.scheduleTask('remove_leftover_order_fiatleak', this.removeLeftoverOrderTask.bind(this, 'fiatleak'), 5000, true);
+            task.scheduleTask('remove_leftover_order_tangled', this.removeLeftoverOrderTask.bind(this, 'tangled'), 5000, true);
 
             const strategyRepository = database.getRepository('strategy');
             strategyRepository.list({'status': 1})

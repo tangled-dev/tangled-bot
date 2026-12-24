@@ -30,6 +30,18 @@ export default class Strategy {
         });
     }
 
+    /**
+     * adds an order's amount to the strategy, or takes back (a negative amount)
+     * what the order did not fill
+     */
+    addAmountTraded(strategyID, amount) {
+        return new Promise((resolve, reject) => {
+            this.database.run('UPDATE strategy SET amount_traded = MAX(0, COALESCE(amount_traded, 0) + ?) WHERE strategy_id = ?', [
+                amount,
+                strategyID
+            ], err => err ? reject(err) : resolve());
+        });
+    }
 
     upsert(strategy) {
         return new Promise((resolve, reject) => {

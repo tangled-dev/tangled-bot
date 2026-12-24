@@ -3,7 +3,10 @@ import axios from 'axios';
 
 class FiatleakApi {
     constructor() {
-        this.api = axios.create({baseURL: 'https://fiatleak.com/api'});
+        this.api = axios.create({
+            baseURL: 'https://fiatleak.com/api',
+            timeout: 10000
+        });
     }
 
     async getPrice(ticker) {

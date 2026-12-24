@@ -60,6 +60,7 @@ CREATE TABLE `order`
     deals        TEXT NULL,
     timestamp    INT      NOT NULL,
     order_ttl    INT      NOT NULL,
+    strategy_id  CHAR(16) NULL CHECK (length(strategy_id) <= 16),
     status       TINYINT  NOT NULL DEFAULT 1 CHECK (length(status) <= 3 AND TYPEOF(status) = 'integer'),
     create_date  INT      NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)) CHECK (length(create_date) <= 10 AND TYPEOF(create_date) = 'integer'),
     UNIQUE (exchange_id, order_id),
@@ -107,6 +108,6 @@ INSERT INTO normalization (normalization_name, normalization_id)
 VALUES ('fiatleak_exchange_api_key', 'AEK83XHR6');
 
 INSERT INTO schema_information (key, value)
-VALUES ("version", "3");
+VALUES ("version", "4");
 
 COMMIT;
