@@ -31,7 +31,7 @@ export default class Order {
     }
 
 
-    upsert(exchangeId, orderNumber, price, orderSize, orderFilled, state, action, orderType, symbol, timestamp, orderTTL, status) {
+    upsert(exchangeId, orderNumber, price, orderSize, orderFilled, state, action, orderType, symbol, timestamp, orderTTL, status, strategyID) {
         return new Promise((resolve, reject) => {
             this.database.run(`INSERT INTO \`order\` (order_id,
                                                       exchange_id, order_number,
@@ -41,10 +41,10 @@ export default class Order {
                                                       action, order_type,
                                                       symbol,
                                                       timestamp, order_ttl,
-                                                      status)
+                                                      status, strategy_id)
                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                                        ?10, ?11, ?12,
-                                       ?13) ON CONFLICT(exchange_id, order_number) DO
+                                       ?13, ?14) ON CONFLICT(exchange_id, order_number) DO
             UPDATE
                 SET price = ?4, order_size = ?5, order_filled = ?6, state = ?7, order_ttl = ?12, status = ?13`, [
                 Database.generateID(16),
@@ -59,7 +59,8 @@ export default class Order {
                 symbol,
                 timestamp,
                 orderTTL,
-                status || 1
+                status || 1,
+                strategyID
             ], (err) => {
                 if (err) {
                     reject(err);
